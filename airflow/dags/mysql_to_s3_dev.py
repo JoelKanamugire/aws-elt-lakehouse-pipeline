@@ -5,7 +5,7 @@ from airflow.providers.standard.operators.bash import BashOperator
 from airflow.sdk import DAG
 
 # table_config has no imports, so it is safe to load at DAG-parse time.
-# (incremental_ingest is not: it reads env vars and imports pandas on import.)
+# (mysql_to_s3 is not: it reads env vars and imports pandas on import.)
 from src.ingestion.table_config import TABLE_CONFIG
 
 ENVIRONMENT = "dev"
@@ -48,7 +48,7 @@ with DAG(
     for table in TABLE_CONFIG:
         BashOperator(
             task_id=f"ingest_{table}",
-            bash_command=f"python -m src.ingestion.incremental_ingest --table {table}",
+            bash_command=f"python -m src.ingestion.mysql_to_s3 --table {table}",
             # Pin the target here so the DAG never depends on whatever
             # ENVIRONMENT/S3_BUCKET the container happens to have.
             env={
