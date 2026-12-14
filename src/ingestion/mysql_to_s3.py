@@ -1,7 +1,7 @@
 import argparse
 import json
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from .table_config import TABLE_CONFIG
 
@@ -9,15 +9,18 @@ import boto3
 import pandas as pd
 import pymysql
 from dotenv import load_dotenv
-import argparse
 
-from .table_config import TABLE_CONFIG
 
 
 load_dotenv()
 
 ENVIRONMENT = os.environ["ENVIRONMENT"]
 S3_BUCKET = os.environ["S3_BUCKET"]
+
+# Rows newer than NOW() minus this are left for the next run.
+SAFETY_LAG_SECONDS = 60
+# Each incremental run re-reads this far behind the stored watermark.
+LOOKBACK_SECONDS = 300
 
 
 def read_watermark(watermark_key: str) -> str | None:
@@ -48,6 +51,76 @@ def read_watermark(watermark_key: str) -> str | None:
     return last_watermark
 
 
+def prepare_incremental_window(
+    cursor,
+    config: dict,
+    last_watermark: str | None,
+) -> tuple[str, list]:
+    """Return the WHERE clause and params for an incremental extract.
+
+    Upper bound: database NOW() minus a safety lag, so rows from
+    transactions that have not committed yet are picked up next run
+    instead of being skipped forever.
+    Lower bound: the stored watermark minus a lookback, so rows that
+    committed late with an older timestamp are re-read. Duplicates this
+    creates are expected and removed downstream by primary key.
+    """
+    table_name = config["name"]
+    watermark_column = config["watermark_column"]
+
+    # The window comparisons only make sense on a real timestamp column.
+    cursor.execute(
+        """
+        SELECT DATA_TYPE AS data_type
+        FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE()
+          AND TABLE_NAME = %s
+          AND COLUMN_NAME = %s;
+        """,
+        (table_name, watermark_column),
+    )
+    column = cursor.fetchone()
+
+    if column is None:
+        raise ValueError(
+            f"Watermark column {table_name}.{watermark_column} not found."
+        )
+
+    data_type = column["data_type"].lower()
+
+    if data_type not in ("datetime", "timestamp"):
+        raise ValueError(
+            f"Watermark column {table_name}.{watermark_column} is "
+            f"{data_type}; expected datetime or timestamp."
+        )
+
+    # TIMESTAMP values are converted to the session time zone. Use UTC so
+    # NOW(), the extracted values and the stored watermark all agree.
+    # DATETIME values are stored as-is and keep the server's time zone.
+    if data_type == "timestamp":
+        cursor.execute("SET time_zone = '+00:00'")
+
+    cursor.execute(
+        "SELECT NOW(6) - INTERVAL %s SECOND AS upper_bound;",
+        (SAFETY_LAG_SECONDS,),
+    )
+    upper_bound = cursor.fetchone()["upper_bound"]
+
+    if last_watermark is None:
+        return (
+            f"WHERE `{watermark_column}` <= %s",
+            [upper_bound],
+        )
+
+    lower_bound = datetime.fromisoformat(last_watermark) - timedelta(
+        seconds=LOOKBACK_SECONDS
+    )
+    return (
+        f"WHERE `{watermark_column}` > %s AND `{watermark_column}` <= %s",
+        [lower_bound, upper_bound],
+    )
+
+
 def extract_table(
     config: dict,
     last_watermark: str | None = None,
@@ -57,32 +130,9 @@ def extract_table(
     load_type = config["load_type"]
 
     if load_type == "incremental":
-        watermark_column = config["watermark_column"]
-
-        if last_watermark is None:
-            query = f"""
-                SELECT *
-                FROM `{table_name}`
-                ORDER BY `{watermark_column}`, `{primary_key}`;
-            """
-            params = ()
-        else:
-            query = f"""
-                SELECT *
-                FROM `{table_name}`
-                WHERE `{watermark_column}` > %s
-                ORDER BY `{watermark_column}`, `{primary_key}`;
-            """
-            params = (last_watermark,)
-
+        order_by = f"`{config['watermark_column']}`, `{primary_key}`"
     elif load_type == "full_snapshot":
-        query = f"""
-            SELECT *
-            FROM `{table_name}`
-            ORDER BY `{primary_key}`;
-        """
-        params = ()
-
+        order_by = f"`{primary_key}`"
     else:
         raise ValueError(f"Unsupported load type: {load_type}")
 
@@ -98,6 +148,21 @@ def extract_table(
 
     try:
         with connection.cursor() as cursor:
+            where_clause, params = "", []
+
+            if load_type == "incremental":
+                where_clause, params = prepare_incremental_window(
+                    cursor=cursor,
+                    config=config,
+                    last_watermark=last_watermark,
+                )
+
+            query = f"""
+                SELECT *
+                FROM `{table_name}`
+                {where_clause}
+                ORDER BY {order_by};
+            """
             cursor.execute(query, params)
             rows = cursor.fetchall()
 
@@ -131,22 +196,36 @@ def convert_to_parquet(dataframe: pd.DataFrame) -> BytesIO:
     return parquet_buffer
 
 
+def build_s3_key(
+    config: dict,
+    last_watermark: str | None,
+    now: datetime | None = None,
+) -> str:
+    # The key depends only on the run's inputs, so a retry of a failed
+    # run overwrites the same file instead of adding a duplicate.
+    now = now or datetime.now(timezone.utc)
+    table_name = config["name"]
+
+    if config["load_type"] == "full_snapshot":
+        file_name = f"{table_name}.parquet"
+    elif last_watermark is None:
+        file_name = f"{table_name}_from_start.parquet"
+    else:
+        start = last_watermark.replace(" ", "T").replace(":", "-")
+        file_name = f"{table_name}_from_{start}.parquet"
+
+    return (
+        f"{config['s3_prefix'].rstrip('/')}/"
+        f"ingestion_date={now.strftime('%Y-%m-%d')}/"
+        f"{file_name}"
+    )
+
+
 def upload_to_s3(
     parquet_buffer: BytesIO,
-    table_name: str,
-    s3_prefix: str,
+    s3_key: str,
 ) -> str:
     s3_client = boto3.client("s3")
-    now = datetime.now(timezone.utc)
-
-    ingestion_date = now.strftime("%Y-%m-%d")
-    timestamp = now.strftime("%Y-%m-%dT%H-%M-%S-%f")
-
-    s3_key = (
-        f"{s3_prefix.rstrip('/')}/"
-        f"ingestion_date={ingestion_date}/"
-        f"{table_name}_{timestamp}.parquet"
-    )
 
     parquet_buffer.seek(0)
 
@@ -209,15 +288,6 @@ def update_watermark(
     print(f"Watermark updated to : {new_watermark}")
     
     
-    
-def run_table(config: dict) -> None:
-    last_watermark = None
-
-    print(
-        f"Watermark updated at s3://{S3_BUCKET}/{watermark_key}: "
-        f"{new_watermark}"
-    )
-
 
 def run_table(config: dict) -> None:
     table_name = config["name"]
@@ -261,16 +331,23 @@ def run_table(config: dict) -> None:
                 "Upload stopped; watermark unchanged."
             )
 
-        new_watermark = timestamps.max().strftime(
-            "%Y-%m-%d %H:%M:%S.%f"
-        )
+        newest = timestamps.max()
+
+        # The lookback can return only rows older than the stored
+        # watermark; never move the watermark backwards.
+        if last_watermark is not None:
+            newest = max(newest, pd.Timestamp(last_watermark))
+
+        new_watermark = newest.strftime("%Y-%m-%d %H:%M:%S.%f")
 
     parquet_buffer = convert_to_parquet(dataframe)
 
     s3_key = upload_to_s3(
         parquet_buffer=parquet_buffer,
-        table_name=table_name,
-        s3_prefix=config["s3_prefix"],
+        s3_key=build_s3_key(
+            config=config,
+            last_watermark=last_watermark,
+        ),
     )
 
     validate_uploaded_file(
@@ -290,15 +367,7 @@ def run_table(config: dict) -> None:
         "completed successfully."
     )
 
-    print(
-        f"{config['load_type']} load for "
-        f"{config['name']} completed successfully."
-    )
-    
-def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="Ingest a configured MySQL table into S3."
-    )
+ 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
