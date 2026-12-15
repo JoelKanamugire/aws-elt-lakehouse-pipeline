@@ -17,7 +17,7 @@ with DAG(
     - Each table runs independently.
     """,
     start_date=pendulum.datetime(2026, 10, 1, tz="America/Chicago"),
-    schedule=None,  # Test manually before enabling the schedule.
+    schedule="0 19 * * *",  # 7:00 PM CT
     catchup=False,
     max_active_runs=1,
     default_args={
@@ -32,7 +32,7 @@ with DAG(
         BashOperator(
             task_id=f"ingest_{table}",
             bash_command=(
-                f"python -m src.ingestion.incremental_ingest --table {table}"
+                f"python -m src.ingestion.mysql_to_s3 --table {table}"
             ),
             env={
                 "ENVIRONMENT": "prod",
